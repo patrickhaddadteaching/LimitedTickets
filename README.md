@@ -49,33 +49,56 @@ About `body_url`:
 - The address must be public, need no login, and return text of at most 1 MB. Otherwise the call
   returns an error (422) and nothing is created or changed.
 
-### Webhook: phone change requested
-Add `webhook_url` when creating a page to be told when someone asks to move it to another phone:
+### Webhook events
+Add `webhook_url` when creating a page to be told what happens to it:
 
     curl -s -H "$AUTH" "$BASE/api/pages" \
       --data-urlencode "title=Concert ticket" \
       --data-urlencode "body=Row 3, seat 12" \
       --data-urlencode "webhook_url=https://your-server.example/hook"
 
-When a refused phone opens **Enrol this phone**, the app sends a JSON `POST` to that address:
+| `event` | Sent when |
+|---|---|
+| `page_opened` | The authorized phone opens or reloads the page, every time. `first_open` is `true` when this opening locked the page to the phone. |
+| `phone_change_requested` | A refused phone opens **Enrol this phone**. |
+
+Each event is a JSON `POST`. Example of `page_opened`:
 
     {
       "id": "5f0c...",
+      "event": "page_opened",
+      "occurred_at": "2026-12-23T10:15:00+00:00",
+      "token": "the-page-token",
+      "link": "https://your-host/p/the-page-token",
+      "title": "Concert ticket",
+      "user_agent": "the browser of the phone",
+      "first_open": true
+    }
+
+Example of `phone_change_requested`:
+
+    {
+      "id": "a91b...",
       "event": "phone_change_requested",
-      "requested_at": "2026-12-23T10:15:00+00:00",
+      "occurred_at": "2026-12-23T18:42:00+00:00",
       "token": "the-page-token",
       "link": "https://your-host/p/the-page-token",
       "title": "Concert ticket",
       "user_agent": "the browser of the phone asking for access"
     }
 
-- To accept, call `POST /api/pages/<token>/otp` and give the code to the ticket holder. Check who is
-  asking first: anyone who has the link can make a request.
-- At most one event per page per minute, and none while a valid code is waiting to be used.
-- Answer with a 2xx status within 5 seconds. Otherwise the event is retried after 5, then 30 seconds,
-  and then dropped. A retry has the same `id`. Redirects are not followed.
-- The address must be public, so `localhost` does not work. Events are not signed: put a secret in the
-  URL (`?key=...`) and check it on your side.
+`first_open` is only present in `page_opened`. Check `event` before acting: both types go to the same address.
+
+- **Openings:** a refused phone does not send `page_opened`. After a phone change, the new phone's
+  openings have `first_open` set to `false`; after an `unlock`, the next opening is a first one again.
+- **Phone changes:** to accept, call `POST /api/pages/<token>/otp` and give the code to the ticket holder.
+  Check who is asking first: anyone who has the link can make a request. At most one of these events is
+  sent per page per minute, and none while a valid code is waiting to be used.
+- **Delivery:** answer with a 2xx status within 5 seconds. Otherwise the event is retried after 5, then
+  30 seconds, and then dropped. A retry has the same `id`. Events can arrive out of order: use
+  `occurred_at`. Redirects are not followed.
+- **Address:** it must be public, so `localhost` does not work. Events are not signed: put a secret in
+  the URL (`?key=...`) and check it on your side.
 
 In production, serve over HTTPS and leave `COOKIE_SECURE` unset (the device cookie is HTTPS-only).
 
