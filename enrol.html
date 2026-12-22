@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Enrol this phone{% endblock %}
+{% block content %}
+<div class="card">
+  <h1>Enrol this phone</h1>
+  <p>Enter the 6-digit code given to you by the organiser. This phone will replace the one that
+     currently has access, and the other phone will lose access.</p>
+  {% if error %}<p><strong>{{ error }}</strong></p>{% endif %}
+  <form method="post">
+    <p><input name="otp" inputmode="numeric" pattern="[0-9]{6}" maxlength="6"
+              autocomplete="one-time-code" required placeholder="123456"
+              style="font-size:1.5em;letter-spacing:.3em;width:7em"></p>
+    <button type="submit">Enrol this phone</button>
+  </form>
+</div>
+{% endblock %}

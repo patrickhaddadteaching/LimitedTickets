@@ -1,0 +1,12 @@
+{% extends "base.html" %}
+{% block title %}Not available{% endblock %}
+{% block content %}
+<div class="card">
+  <h1>Not available</h1>
+  <p>{{ reason }}</p>
+  {% if enrol_token %}
+  <p><a href="{{ url_for('enrol', token=enrol_token) }}">Enrol this phone</a> — you will need a
+     one-time code from the organiser. This phone will then replace the one that currently has access.</p>
+  {% endif %}
+</div>
+{% endblock %}

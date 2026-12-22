@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>{% block title %}LimitedTickets{% endblock %}</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; padding: 24px;
+           max-width: 720px; margin-inline: auto; line-height: 1.5; }
+    .card { border: 1px solid #8884; border-radius: 12px; padding: 20px; }
+    .muted { opacity: .7; font-size: .9em; }
+    .body { white-space: pre-wrap; }
+    table { width: 100%; border-collapse: collapse; font-size: .9em; }
+    td, th { border-bottom: 1px solid #8884; padding: 6px; text-align: left; vertical-align: top; }
+    input, textarea, button { font: inherit; padding: 6px; }
+    textarea { width: 100%; min-height: 120px; box-sizing: border-box; }
+    code { word-break: break-all; }
+  </style>
+</head>
+<body>
+{% block content %}{% endblock %}
+</body>
+</html>
