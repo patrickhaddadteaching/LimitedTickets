@@ -30,13 +30,20 @@ from flask import (
     Flask, abort, g, make_response, redirect, render_template, request, url_for,
 )
 
+import webhook
+from fetch import FetchError, fetch_text
+
 DB_PATH = os.environ.get("DB_PATH", os.path.join(os.path.dirname(__file__), "pages.db"))
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
 # Set COOKIE_SECURE=0 only for local testing over plain http.
 COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "1") != "0"
 COOKIE_MAX_AGE = 60 * 60 * 24 * 365 * 5  # 5 years
-OTP_TTL = 10 * 60          # an enrolment code is valid for 10 minutes
+# Enrolment codes: defaults, and the limits accepted by the API.
+OTP_TTL = 10 * 60          # seconds a code is valid
+OTP_TTL_RANGE = (60, 7 * 24 * 60 * 60)   # 1 minute to 7 days
 OTP_MAX_ATTEMPTS = 5       # wrong guesses before the code is cancelled
+OTP_MAX_ATTEMPTS_RANGE = (1, 20)
+WEBHOOK_INTERVAL = 60      # at most one webhook event per page in this many seconds
 
 app = Flask(__name__)
 
@@ -55,7 +62,10 @@ CREATE TABLE IF NOT EXISTS pages (
     claimed_ua   TEXT,
     otp_hash     TEXT,
     otp_expires  INTEGER,
-    otp_attempts INTEGER NOT NULL DEFAULT 0
+    otp_attempts INTEGER NOT NULL DEFAULT 0,
+    webhook_url  TEXT,
+    webhook_last INTEGER,
+    otp_max_attempts INTEGER NOT NULL DEFAULT 5
 );
 """
 
@@ -64,6 +74,9 @@ MIGRATIONS = {
     "otp_hash": "ALTER TABLE pages ADD COLUMN otp_hash TEXT",
     "otp_expires": "ALTER TABLE pages ADD COLUMN otp_expires INTEGER",
     "otp_attempts": "ALTER TABLE pages ADD COLUMN otp_attempts INTEGER NOT NULL DEFAULT 0",
+    "webhook_url": "ALTER TABLE pages ADD COLUMN webhook_url TEXT",
+    "webhook_last": "ALTER TABLE pages ADD COLUMN webhook_last INTEGER",
+    "otp_max_attempts": "ALTER TABLE pages ADD COLUMN otp_max_attempts INTEGER NOT NULL DEFAULT 5",
 }
 
 
@@ -99,13 +112,13 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def create_page(title: str, body: str) -> str:
+def create_page(title: str, body: str, webhook_url: str | None = None) -> str:
     """Create a page and return its unguessable token."""
     token = secrets.token_urlsafe(16)
     with closing(connect()) as conn:
         conn.execute(
-            "INSERT INTO pages (token, title, body, created_at) VALUES (?, ?, ?, ?)",
-            (token, title, body, now()),
+            "INSERT INTO pages (token, title, body, created_at, webhook_url) VALUES (?, ?, ?, ?, ?)",
+            (token, title, body, now(), webhook_url),
         )
     return token
 
@@ -118,12 +131,13 @@ def otp_hash(token: str, code: str) -> str:
     return hashlib.sha256(f"{token}:{code}".encode()).hexdigest()
 
 
-def issue_otp(token: str) -> str:
+def issue_otp(token: str, ttl: int, max_attempts: int) -> str:
     """Create a new one-time enrolment code for a page, replacing any previous one."""
     code = f"{secrets.randbelow(10**6):06d}"
     db().execute(
-        "UPDATE pages SET otp_hash = ?, otp_expires = ?, otp_attempts = 0 WHERE token = ?",
-        (otp_hash(token, code), int(time.time()) + OTP_TTL, token),
+        "UPDATE pages SET otp_hash = ?, otp_expires = ?, otp_attempts = 0, otp_max_attempts = ? "
+        "WHERE token = ?",
+        (otp_hash(token, code), int(time.time()) + ttl, max_attempts, token),
     )
     return code
 
@@ -232,6 +246,31 @@ def view_page(token):
     return bind_device(resp, token, secret)
 
 
+def notify_phone_change(page):
+    """Tell the page's webhook that a refused phone asks to become the authorized one."""
+    if not page["webhook_url"]:
+        return
+    ts = int(time.time())
+    if page["otp_hash"] and (page["otp_expires"] or 0) >= ts:
+        return  # a code was already issued: the visitor is here to type it
+    cur = db().execute(
+        "UPDATE pages SET webhook_last = ? "
+        "WHERE token = ? AND (webhook_last IS NULL OR webhook_last <= ?)",
+        (ts, page["token"], ts - WEBHOOK_INTERVAL),
+    )
+    if cur.rowcount != 1:
+        return  # an event was sent a moment ago
+    webhook.send(page["webhook_url"], {
+        "id": secrets.token_hex(16),
+        "event": "phone_change_requested",
+        "requested_at": now(),
+        "token": page["token"],
+        "link": page_link(page["token"]),
+        "title": page["title"],
+        "user_agent": request.headers.get("User-Agent", "")[:500],
+    })
+
+
 @app.route("/p/<token>/enrol", methods=["GET", "POST"])
 def enrol(token):
     """A refused phone enters an OTP to become the page's only authorized phone."""
@@ -244,6 +283,7 @@ def enrol(token):
         return redirect(url_for("view_page", token=token))
 
     if request.method == "GET":
+        notify_phone_change(page)
         return render_template("enrol.html", token=token)
 
     code = request.form.get("otp", "").strip()
@@ -257,7 +297,7 @@ def enrol(token):
             "UPDATE pages SET otp_attempts = otp_attempts + 1 WHERE token = ?", (token,))
         db().execute(
             "UPDATE pages SET otp_hash = NULL, otp_expires = NULL "
-            "WHERE token = ? AND otp_attempts >= ?", (token, OTP_MAX_ATTEMPTS))
+            "WHERE token = ? AND otp_attempts >= otp_max_attempts", (token,))
         return render_template("enrol.html", token=token, error="Wrong code."), 403
 
     # Correct code: replace the authorized phone. The WHERE clause makes the code
@@ -304,6 +344,11 @@ def page_link(token: str) -> str:
     return url_for("view_page", token=token, _external=True)
 
 
+@app.errorhandler(FetchError)
+def fetch_failed(exc):
+    return {"error": str(exc)}, 422
+
+
 @app.route("/api/pages", methods=["GET"])
 def api_list():
     require_admin()
@@ -317,6 +362,7 @@ def api_list():
             "claimed": p["device_hash"] is not None,
             "claimed_at": p["claimed_at"],
             "claimed_ua": p["claimed_ua"],
+            "webhook_url": p["webhook_url"],
         }
         for p in pages
     ]}
@@ -327,15 +373,23 @@ def api_create():
     require_admin()
     title = request.form.get("title", "").strip()
     body = request.form.get("body", "").strip()
-    if not title or not body:
-        return {"error": "title and body are required"}, 400
+    body_url = request.form.get("body_url", "").strip()
+    if body and body_url:
+        return {"error": "send body or body_url, not both"}, 400
+    if not title or not (body or body_url):
+        return {"error": "title and body (or body_url) are required"}, 400
     try:
         count = int(request.form.get("count", 1))
     except ValueError:
         count = 0
     if not 1 <= count <= 500:
         return {"error": "count must be a number from 1 to 500"}, 400
-    tokens = [create_page(title, body) for _ in range(count)]
+    webhook_url = request.form.get("webhook_url", "").strip() or None
+    if webhook_url and not webhook.is_valid_url(webhook_url):
+        return {"error": "webhook_url must be a valid http:// or https:// address"}, 400
+    if body_url:
+        body = fetch_text(body_url)
+    tokens = [create_page(title, body, webhook_url) for _ in range(count)]
     return {"pages": [{"token": t, "link": page_link(t)} for t in tokens]}, 201
 
 
@@ -353,16 +407,64 @@ def api_unlock(token):
     return {"token": token, "claimed": False}
 
 
+def int_field(name: str, default: int, limits: tuple[int, int]) -> int | None:
+    """Read a whole number from the form; None if it is invalid or out of limits."""
+    try:
+        value = int(request.form.get(name, default))
+    except ValueError:
+        return None
+    return value if limits[0] <= value <= limits[1] else None
+
+
 @app.route("/api/pages/<token>/otp", methods=["POST"])
 def api_otp(token):
     """Create an enrolment code for a page, e.g. when its phone was lost."""
     require_admin()
+    ttl = int_field("expires_in", OTP_TTL, OTP_TTL_RANGE)
+    if ttl is None:
+        return {"error": "expires_in must be a number of seconds from %d to %d" % OTP_TTL_RANGE}, 400
+    max_attempts = int_field("max_attempts", OTP_MAX_ATTEMPTS, OTP_MAX_ATTEMPTS_RANGE)
+    if max_attempts is None:
+        return {"error": "max_attempts must be a number from %d to %d" % OTP_MAX_ATTEMPTS_RANGE}, 400
     page = db().execute("SELECT device_hash FROM pages WHERE token = ?", (token,)).fetchone()
     if page is None:
         return {"error": "page not found"}, 404
     if not page["device_hash"]:
         return {"error": "page is not locked to a phone; just open its link"}, 409
-    return {"token": token, "code": issue_otp(token), "expires_in": OTP_TTL}
+    return {"token": token, "code": issue_otp(token, ttl, max_attempts),
+            "expires_in": ttl, "max_attempts": max_attempts}
+
+
+@app.route("/api/pages/<token>", methods=["PATCH"])
+def api_update(token):
+    """Change a page's title and/or body. The link and the phone lock are kept."""
+    require_admin()
+    title = request.form.get("title")
+    body = request.form.get("body")
+    body_url = request.form.get("body_url")
+    if body is not None and body_url is not None:
+        return {"error": "send body or body_url, not both"}, 400
+    if title is None and body is None and body_url is None:
+        return {"error": "send title, body or body_url"}, 400
+    title = title.strip() if title is not None else None
+    body = body.strip() if body is not None else None
+    if title == "" or body == "":
+        return {"error": "title and body cannot be empty"}, 400
+    if body_url is not None:
+        if db().execute("SELECT 1 FROM pages WHERE token = ?", (token,)).fetchone() is None:
+            return {"error": "page not found"}, 404
+        body = fetch_text(body_url.strip())
+    # COALESCE keeps the current value of a field that was not sent.
+    cur = db().execute(
+        "UPDATE pages SET title = COALESCE(?, title), body = COALESCE(?, body) WHERE token = ?",
+        (title, body, token),
+    )
+    if cur.rowcount == 0:
+        return {"error": "page not found"}, 404
+    page = db().execute("SELECT title, body FROM pages WHERE token = ?", (token,)).fetchone()
+    if page is None:  # deleted in the meantime
+        return {"error": "page not found"}, 404
+    return {"token": token, "link": page_link(token), "title": page["title"], "body": page["body"]}
 
 
 @app.route("/api/pages/<token>", methods=["DELETE"])
