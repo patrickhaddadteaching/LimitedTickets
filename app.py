@@ -43,7 +43,7 @@ OTP_TTL = 10 * 60          # seconds a code is valid
 OTP_TTL_RANGE = (60, 7 * 24 * 60 * 60)   # 1 minute to 7 days
 OTP_MAX_ATTEMPTS = 5       # wrong guesses before the code is cancelled
 OTP_MAX_ATTEMPTS_RANGE = (1, 20)
-WEBHOOK_INTERVAL = 60      # at most one webhook event per page in this many seconds
+WEBHOOK_INTERVAL = 60      # at most one phone change event per page in this many seconds
 
 app = Flask(__name__)
 
@@ -218,6 +218,22 @@ def is_owner(page) -> bool:
 ALREADY_CLAIMED = "This page has already been opened on another device."
 
 
+def send_event(page, event: str, **details):
+    """Send an event to the page's webhook, if it has one."""
+    if not page["webhook_url"]:
+        return
+    webhook.send(page["webhook_url"], {
+        "id": secrets.token_hex(16),
+        "event": event,
+        "occurred_at": now(),
+        "token": page["token"],
+        "link": page_link(page["token"]),
+        "title": page["title"],
+        "user_agent": request.headers.get("User-Agent", "")[:500],
+        **details,
+    })
+
+
 @app.route("/p/<token>")
 def view_page(token):
     page, error = load_page_for_phone(token)
@@ -227,6 +243,7 @@ def view_page(token):
     # Already claimed: only the owning device may see it.
     if page["device_hash"]:
         if is_owner(page):
+            send_event(page, "page_opened", first_open=False)
             return render_template("page.html", page=page)
         return denied(ALREADY_CLAIMED, enrol_token=token)
 
@@ -242,6 +259,7 @@ def view_page(token):
         # Another phone won the race a moment ago.
         return denied(ALREADY_CLAIMED, enrol_token=token)
 
+    send_event(page, "page_opened", first_open=True)
     resp = make_response(render_template("page.html", page=page, first_open=True))
     return bind_device(resp, token, secret)
 
@@ -260,15 +278,7 @@ def notify_phone_change(page):
     )
     if cur.rowcount != 1:
         return  # an event was sent a moment ago
-    webhook.send(page["webhook_url"], {
-        "id": secrets.token_hex(16),
-        "event": "phone_change_requested",
-        "requested_at": now(),
-        "token": page["token"],
-        "link": page_link(page["token"]),
-        "title": page["title"],
-        "user_agent": request.headers.get("User-Agent", "")[:500],
-    })
+    send_event(page, "phone_change_requested")
 
 
 @app.route("/p/<token>/enrol", methods=["GET", "POST"])
